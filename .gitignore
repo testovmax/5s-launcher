@@ -5,6 +5,11 @@ tools/connections.json
 tools/connections.json.bak
 tools/tunnel.pid
 tools/tunnel.userstop
+tools/tunnel.ready
+tools/tunnel-worker.json
+tools/tunnel-client.json
+tools/gost-process.json
+tools/proxy-backup.json
 tools/vless.link
 tools/vless.json
 tools/xray.exe
@@ -15,3 +20,4 @@ tools/*.log
 # --- binaries and build artefacts ---
 
 tools/5s-launcher.exe
+tests/.5S test */

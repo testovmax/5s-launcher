@@ -3,23 +3,26 @@
 #
 # Servers live in tools\connections.json (gitignored). The first launch
 # imports tools\tunnel.local.cmd once, if the json file is not there yet.
-# tools\tunnel.active.cmd is generated from the selected server for start-tunnel.bat.
 
 $BaseDir     = Split-Path -Parent $PSScriptRoot
 $ToolsDir    = $PSScriptRoot
-$TunnelBat   = "$ToolsDir\start-tunnel.bat"
 $TunnelCfg   = "$ToolsDir\tunnel.local.cmd"
-$ActiveCmd   = "$ToolsDir\tunnel.active.cmd"
 $ConfigFile  = "$ToolsDir\connections.json"
 $TunnelLog   = "$ToolsDir\tunnel.log"
-$TunnelPid   = "$ToolsDir\tunnel.pid"
+$TunnelClientLog = "$ToolsDir\tunnel-client.log"
+$TunnelWorkerLog = "$ToolsDir\tunnel-worker.log"
+$TunnelWorker = "$ToolsDir\start-tunnel.ps1"
+$TunnelProcess = "$ToolsDir\tunnel-worker.json"
+$TunnelClient  = "$ToolsDir\tunnel-client.json"
+$TunnelReady   = "$ToolsDir\tunnel.ready"
 $TunnelUserStop = "$ToolsDir\tunnel.userstop"
-$VlessFile   = "$ToolsDir\vless.link"
-$VlessScript = "$ToolsDir\start-vless.ps1"
 $GostExe     = "$ToolsDir\gost.exe"
+$GostProcess = "$ToolsDir\gost-process.json"
 $XrayExe     = "$ToolsDir\xray.exe"
 $VlessJson   = "$ToolsDir\vless.json"
 $GostLog     = "$ToolsDir\gost.log"
+$ProxyBackup = "$ToolsDir\proxy-backup.json"
+$ProxySettingsPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 $IconFile    = "$ToolsDir\icon-1a.ico"
 $LogoFile    = "$ToolsDir\logo.png"
 $TunnelPort  = 5555
@@ -57,7 +60,7 @@ function Get-DirectSourceIp {
 
 function Read-LogTail([string]$Path, [int]$Lines) {
     if (-not (Test-Path -LiteralPath $Path)) { return "" }
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    try { $bytes = [System.IO.File]::ReadAllBytes($Path) } catch [System.IO.IOException] { return "" }
     if ($bytes.Length -eq 0) { return "" }
     $text = $null
     $utf8 = New-Object System.Text.UTF8Encoding $false, $true
@@ -105,14 +108,6 @@ function Get-VlessEndpoint([string]$Link) {
     $u = $Link.Trim()
     if ($u -match '^vless://[^@\s]+@([^:?/#\s]+):(\d+)') { return "$($Matches[1]):$($Matches[2])" }
     $null
-}
-
-function Get-VlessDialLink([string]$Link) {
-    $u = $Link.Trim()
-    $hash = $u.IndexOf("#")
-    if ($hash -ge 0) { $u = $u.Substring(0, $hash) }
-    if ($u -notmatch '^vless://') { return $null }
-    $u
 }
 
 # Always a new List. Write-Output -NoEnumerate keeps a 1-item list from
@@ -217,27 +212,6 @@ function Write-ConfigFile($Cfg) {
     [pscustomobject]@{ routing = $routing; activeId = $(if ($active) { $active } else { $null }); connections = (ConvertTo-ConnList $conns) }
 }
 
-function Write-ActiveTunnelCmd($Cfg) {
-    $active = $null
-    if ($Cfg.activeId) {
-        $active = Find-Connection $Cfg.connections ([string]$Cfg.activeId)
-    }
-    $utf8 = New-Object System.Text.UTF8Encoding $false
-    if (-not $active) {
-        $text = "@echo off`r`nset SSH_TARGET=`r`nset SSH_IDENTITY=`r`nset SOCKS_PORT=$TunnelPort`r`n"
-        [System.IO.File]::WriteAllText($ActiveCmd, $text, $utf8)
-        return
-    }
-    $text = @"
-@echo off
-set SSH_TARGET=$($active.target)
-set SSH_IDENTITY=$($active.identity)
-set SSH_BIND=$(Get-DirectSourceIp)
-set SOCKS_PORT=$TunnelPort
-"@
-    [System.IO.File]::WriteAllText($ActiveCmd, $text.Replace("`n", "`r`n") + "`r`n", $utf8)
-}
-
 function Read-LauncherConfig {
     if (-not (Test-Path -LiteralPath $ConfigFile)) { return $null }
     $raw = [System.IO.File]::ReadAllText($ConfigFile)
@@ -270,15 +244,11 @@ function Get-LauncherConfig {
         activeId    = $legacy.activeId
         connections = $legacy.connections
     }
-    $saved = Write-ConfigFile $fresh
-    Write-ActiveTunnelCmd $saved
-    $saved
+    Write-ConfigFile $fresh
 }
 
 function Save-LauncherConfig($Cfg) {
-    $saved = Write-ConfigFile $Cfg
-    Write-ActiveTunnelCmd $saved
-    $saved
+    Write-ConfigFile $Cfg
 }
 
 function Get-ActiveConnection {
@@ -382,44 +352,71 @@ function Remove-Connection([string]$Id) {
     "Подключение удалено."
 }
 
-function Tunnel-Up {
-    if (-not (Test-Listen $TunnelPort)) { return $false }
-    [bool](@(Get-Process -Name ssh,gost,xray -ErrorAction SilentlyContinue))
+function Save-ProcessIdentity([string]$Path, [System.Diagnostics.Process]$Process) {
+    $identity = @{ id = $Process.Id; started = $Process.StartTime.ToUniversalTime().Ticks }
+    [System.IO.File]::WriteAllText($Path, ($identity | ConvertTo-Json -Compress))
 }
-function Gost-Up {
-    (Test-Listen $BridgePort) -and [bool](Get-Process -Name gost -ErrorAction SilentlyContinue)
+
+function Get-OwnedProcess([string]$Path) {
+    try {
+        $identity = [System.IO.File]::ReadAllText($Path) | ConvertFrom-Json
+        $process = Get-Process -Id $identity.id -ErrorAction Stop
+        if ($process.StartTime.ToUniversalTime().Ticks -eq $identity.started) { $process }
+    } catch {}
 }
-function Proxy-On {
-    $reg = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-    ($reg.ProxyEnable -eq 1) -and ($reg.ProxyServer -eq "127.0.0.1:$BridgePort")
+
+function Invoke-NetworkChange([scriptblock]$Action, [object[]]$ArgumentList = @()) {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $pathBytes = [Text.Encoding]::UTF8.GetBytes($ToolsDir.ToUpperInvariant())
+        $mutexName = 'Local\5SLauncher-' + [BitConverter]::ToString($hash.ComputeHash($pathBytes))
+    } finally {
+        $hash.Dispose()
+    }
+    $mutex = [Threading.Mutex]::new($false, $mutexName)
+    $locked = $false
+    try {
+        try { $locked = $mutex.WaitOne(8000) } catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (-not $locked) { throw 'Другая операция с туннелем или прокси ещё выполняется.' }
+        & $Action @ArgumentList
+    } finally {
+        if ($locked) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
 }
-function ProxyPair-On { (Gost-Up) -and (Proxy-On) }
 
 function Get-ListenerProcessId([int]$Port) {
-    $needle = ':' + $Port + ' '
+    $endpoint = "127.0.0.1:$Port"
     foreach ($line in @(netstat.exe -ano -p tcp)) {
-        if ($line -notlike "*$needle*") { continue }
-        if ($line -notmatch 'LISTENING\s+(\d+)\s*$') { continue }
-        return [int]$Matches[1]
+        $fields = $line.Trim() -split '\s+'
+        # A listening socket has no remote endpoint. Avoid localized state names.
+        if ($fields.Count -eq 5 -and $fields[1] -eq $endpoint -and $fields[2] -eq '0.0.0.0:0') {
+            return [int]$fields[4]
+        }
     }
-    $null
 }
 
-function Set-SystemProxy([bool]$On, [bool]$Routing) {
-    $reg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-    if ($On) {
-        $masks = @($InternalBypass)
-        if ($Routing) { $masks = @(@(Get-Bypass) + @($InternalBypass)) }
-        $unique = [System.Collections.Generic.List[string]]::new()
-        foreach ($m in $masks) {
-            if ($m -and -not $unique.Contains($m)) { $unique.Add($m) }
-        }
-        Set-ItemProperty $reg ProxyEnable 1
-        Set-ItemProperty $reg ProxyServer "127.0.0.1:$BridgePort"
-        Set-ItemProperty $reg ProxyOverride ($unique -join ";")
-    } else {
-        Set-ItemProperty $reg ProxyEnable 0
-    }
+function Tunnel-Requested { [bool](Get-OwnedProcess $TunnelProcess) }
+
+function Tunnel-Up {
+    if (-not (Test-Path -LiteralPath $TunnelReady) -or -not (Tunnel-Requested)) { return $false }
+    $client = Get-OwnedProcess $TunnelClient
+    [bool]($client -and (Test-Listen $TunnelPort) -and (Get-ListenerProcessId $TunnelPort) -eq $client.Id)
+}
+
+function Gost-Up {
+    $process = Get-OwnedProcess $GostProcess
+    [bool]($process -and (Test-Listen $BridgePort) -and (Get-ListenerProcessId $BridgePort) -eq $process.Id)
+}
+
+function Proxy-On {
+    $reg = Get-ItemProperty -LiteralPath $ProxySettingsPath -ErrorAction Stop
+    ($reg.ProxyEnable -eq 1) -and ($reg.ProxyServer -eq "127.0.0.1:$BridgePort")
+}
+
+function ProxyPair-On { (Gost-Up) -and (Proxy-On) }
+
+function Send-SystemProxyChanged {
     if (-not ("PInvoke.WinINet" -as [type])) {
         $sig = '[DllImport("wininet.dll", SetLastError = true, CharSet = CharSet.Auto)] public static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);'
         Add-Type -MemberDefinition $sig -Name WinINet -Namespace PInvoke | Out-Null
@@ -428,68 +425,83 @@ function Set-SystemProxy([bool]$On, [bool]$Routing) {
     [PInvoke.WinINet]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null
 }
 
-function Start-VlessTunnel($Conn) {
-    if (-not (Test-Path -LiteralPath $XrayExe)) { return "Не найден tools\xray.exe. VLESS поднимает Xray, не gost." }
-    if (-not (Test-Path -LiteralPath $VlessScript)) { return "Не найден start-vless.ps1." }
-    $dial = Get-VlessDialLink $Conn.link
-    if (-not $dial) { return "Ссылка vless:// неполная." }
-    if (Tunnel-Up) { return "Туннель уже работает ($($Conn.name))." }
-    if (Test-Listen $TunnelPort) { return "Порт $TunnelPort занят другим процессом." }
-    Remove-Item -LiteralPath $TunnelUserStop -Force -ErrorAction SilentlyContinue
-    $global:FiveSUserStoppedTunnel = $false
-    Stop-TunnelLoop
-    $utf8 = New-Object System.Text.UTF8Encoding $false
-    [System.IO.File]::WriteAllText($VlessFile, $dial, $utf8)
-    Remove-Item -LiteralPath $TunnelLog -ErrorAction SilentlyContinue
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "powershell.exe"
-    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$VlessScript`""
-    $psi.WorkingDirectory = $ToolsDir
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    Set-Content -LiteralPath $TunnelPid -Value $proc.Id -Encoding ascii
-    Start-Sleep -Seconds 2
-    if (Tunnel-Up) { return "Туннель VLESS к $($Conn.name) поднялся." }
-    $tail = ""
-    if (Test-Path -LiteralPath $TunnelLog) {
-        $tail = Read-LogTail $TunnelLog 2
+function Restore-SystemProxy($Settings) {
+    $current = Get-ItemProperty -LiteralPath $ProxySettingsPath -ErrorAction Stop
+    foreach ($name in 'ProxyEnable', 'ProxyServer', 'ProxyOverride') {
+        if ($null -ne $Settings.$name) {
+            Set-ItemProperty -LiteralPath $ProxySettingsPath -Name $name -Value $Settings.$name -ErrorAction Stop
+        } elseif ($current.PSObject.Properties[$name]) {
+            Remove-ItemProperty -LiteralPath $ProxySettingsPath -Name $name -ErrorAction Stop
+        }
     }
-    if ($tail) { return "Туннель VLESS не поднялся. $tail" }
-    "Туннель VLESS не поднялся. Подробности в tools\tunnel.log."
+}
+
+function Set-SystemProxy([bool]$On, [bool]$Routing) {
+    $current = Get-ItemProperty -LiteralPath $ProxySettingsPath -ErrorAction Stop
+    if (-not $On) {
+        if ($current.ProxyServer -eq "127.0.0.1:$BridgePort") {
+            if (Test-Path -LiteralPath $ProxyBackup) {
+                Restore-SystemProxy ([System.IO.File]::ReadAllText($ProxyBackup) | ConvertFrom-Json)
+            } else {
+                Set-ItemProperty -LiteralPath $ProxySettingsPath -Name ProxyEnable -Value 0 -ErrorAction Stop
+            }
+            Send-SystemProxyChanged
+        }
+        Remove-Item -LiteralPath $ProxyBackup -Force -ErrorAction SilentlyContinue
+        return
+    }
+
+    $previous = $current | Select-Object ProxyEnable, ProxyServer, ProxyOverride
+    if (-not (Proxy-On)) {
+        [System.IO.File]::WriteAllText($ProxyBackup, ($previous | ConvertTo-Json -Compress))
+    }
+    $masks = @($InternalBypass)
+    if ($Routing) { $masks = @(@(Get-Bypass) + $masks) }
+    try {
+        Set-ItemProperty -LiteralPath $ProxySettingsPath -Name ProxyServer -Value "127.0.0.1:$BridgePort" -ErrorAction Stop
+        Set-ItemProperty -LiteralPath $ProxySettingsPath -Name ProxyOverride -Value (($masks | Select-Object -Unique) -join ';') -ErrorAction Stop
+        Set-ItemProperty -LiteralPath $ProxySettingsPath -Name ProxyEnable -Value 1 -ErrorAction Stop
+    } catch {
+        Restore-SystemProxy $previous
+        throw
+    }
+    Send-SystemProxyChanged
 }
 
 function Start-Tunnel {
     $conn = Get-ActiveConnection
     if (-not $conn) { return "Нет сервера. Добавьте подключение в пульте." }
-    if ($conn.protocol -eq "vless") { return (Start-VlessTunnel $conn) }
-    if (-not (Test-Path -LiteralPath $TunnelBat)) { return "Не найден $TunnelBat." }
-    if ($conn.identity -and -not (Test-Path -LiteralPath $conn.identity)) {
+    if (Tunnel-Requested) { return "Туннель уже запущен или подключается." }
+    if ($conn.protocol -eq 'vless') {
+        if (-not (Test-Path -LiteralPath $XrayExe)) { return "Не найден tools\xray.exe." }
+        if (-not (Get-VlessEndpoint $conn.link)) { return "Ссылка vless:// неполная." }
+    } elseif (-not (Get-Command ssh.exe -ErrorAction SilentlyContinue)) {
+        return "Не найден клиент OpenSSH (ssh.exe)."
+    } elseif ($conn.identity -and -not (Test-Path -LiteralPath $conn.identity -PathType Leaf)) {
         return "Ключ не найден: $($conn.identity)"
     }
-    Remove-Item -LiteralPath $TunnelUserStop -Force -ErrorAction SilentlyContinue
-    $global:FiveSUserStoppedTunnel = $false
-    Write-ActiveTunnelCmd (Get-LauncherConfig)
-    if (Tunnel-Up) { return "Туннель уже работает ($($conn.name))." }
-    if (Test-Listen $TunnelPort) { return "Порт $TunnelPort занят другим процессом." }
     Stop-TunnelLoop
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $TunnelBat
-    $psi.WorkingDirectory = $ToolsDir
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
-    $psi.EnvironmentVariables["NO_PAUSE"] = "1"
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    Set-Content -LiteralPath $TunnelPid -Value $proc.Id -Encoding ascii
-    Start-Sleep -Seconds 3
-    if (Tunnel-Up) { return "Туннель к $($conn.name) поднялся." }
-    $tail = ""
-    if (Test-Path -LiteralPath $TunnelLog) {
-        $tail = Read-LogTail $TunnelLog 2
+    if (Test-Listen $TunnelPort) { return "Порт $TunnelPort занят другим процессом." }
+    Remove-Item -LiteralPath $TunnelUserStop,$TunnelLog,$TunnelClientLog -Force -ErrorAction SilentlyContinue
+    $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$TunnelWorker`"" `
+        -WorkingDirectory $ToolsDir -WindowStyle Hidden -RedirectStandardError $TunnelWorkerLog -PassThru -ErrorAction Stop
+    try {
+        Save-ProcessIdentity $TunnelProcess $proc
+    } catch {
+        Stop-Process -InputObject $proc -Force -ErrorAction SilentlyContinue
+        throw
     }
-    if ($tail) { return "Туннель не поднялся. $tail" }
-    "Туннель не поднялся. Подробности в tools\tunnel.log."
+    "Подключение к $($conn.name). При сбое туннель попробует подключиться снова."
+}
+
+function Wait-Tunnel {
+    $until = [DateTime]::UtcNow.AddSeconds(20)
+    while (Tunnel-Requested) {
+        if (Tunnel-Up) { return $true }
+        if ([DateTime]::UtcNow -ge $until) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    $false
 }
 
 function Stop-ClaudeApp {
@@ -515,34 +527,33 @@ function Stop-ClaudeApp {
 }
 
 function Stop-TunnelLoop {
-    if (-not (Test-Path -LiteralPath $TunnelPid)) { return }
-    $raw = (Get-Content -LiteralPath $TunnelPid -ErrorAction SilentlyContinue | Select-Object -First 1)
-    if ($raw -match '^\d+$') {
-        & taskkill.exe /PID $raw /T /F 2>$null | Out-Null
+    $worker = Get-OwnedProcess $TunnelProcess
+    if ($worker) {
+        [System.IO.File]::WriteAllText($TunnelUserStop, '1')
+        if (-not $worker.WaitForExit(2500)) {
+            Stop-Process -InputObject $worker -Force -ErrorAction Stop
+            $worker.WaitForExit()
+        }
     }
-    Remove-Item -LiteralPath $TunnelPid -ErrorAction SilentlyContinue
+    $client = Get-OwnedProcess $TunnelClient
+    if ($client) {
+        Stop-Process -InputObject $client -Force -ErrorAction Stop
+        $client.WaitForExit()
+    }
+    Remove-Item -LiteralPath $TunnelProcess,$TunnelClient,$TunnelReady -Force -ErrorAction SilentlyContinue
 }
 
 function Stop-Tunnel {
-    # User asked to stop. The bat and the watcher must not treat this as a crash.
-    $global:FiveSUserStoppedTunnel = $true
-    Set-Content -LiteralPath $TunnelUserStop -Value "1" -Encoding ascii
+    $proxy = Stop-ProxyPair
     Stop-TunnelLoop
-    $listenPid = Get-ListenerProcessId $TunnelPort
-    if ($listenPid) {
-        $owner = Get-Process -Id $listenPid -ErrorAction SilentlyContinue
-        if ($owner -and ($owner.ProcessName -eq "ssh" -or $owner.ProcessName -eq "gost" -or $owner.ProcessName -eq "xray")) {
-            Stop-Process -Id $listenPid -Force -ErrorAction SilentlyContinue
-        }
-    }
-    Start-Sleep -Seconds 1
-    if (Tunnel-Up) { "Туннель ещё жив — проверьте процессы ssh вручную." } else { "Туннель остановлен." }
+    "$proxy Туннель остановлен."
 }
 
 function Switch-Tunnel {
-    $stopped = Stop-Tunnel
+    Stop-TunnelLoop
     $started = Start-Tunnel
-    "$stopped $started"
+    if (-not (Tunnel-Requested)) { return "$started $(Stop-ProxyPair)" }
+    $started
 }
 
 function Start-Gost {
@@ -551,13 +562,19 @@ function Start-Gost {
     if (Test-Listen $BridgePort) { return "Порт $BridgePort занят другим процессом." }
     Remove-Item -LiteralPath $GostLog -ErrorAction SilentlyContinue
     try {
-        Start-Process -FilePath $GostExe -ArgumentList @("-L", "http://127.0.0.1:$BridgePort", "-F", $Socks5) `
-            -WorkingDirectory $ToolsDir -WindowStyle Hidden -RedirectStandardError $GostLog
+        $process = Start-Process -FilePath $GostExe -ArgumentList @("-L", "http://127.0.0.1:$BridgePort", "-F", $Socks5) `
+            -WorkingDirectory $ToolsDir -WindowStyle Hidden -RedirectStandardError $GostLog -PassThru -ErrorAction Stop
+        Save-ProcessIdentity $GostProcess $process
+        $until = [DateTime]::UtcNow.AddSeconds(4)
+        do {
+            if (Gost-Up) { return "Мост gost запущен (127.0.0.1:$BridgePort)." }
+            if ($process.WaitForExit(100)) { break }
+        } while ([DateTime]::UtcNow -lt $until)
     } catch {
+        if ($process) { Stop-Process -InputObject $process -Force -ErrorAction SilentlyContinue }
         return "Ошибка запуска gost: $($_.Exception.Message)"
     }
-    Start-Sleep -Seconds 1
-    if (Gost-Up) { return "Мост gost запущен (127.0.0.1:$BridgePort)." }
+    Stop-Gost | Out-Null
     $tail = ""
     if (Test-Path -LiteralPath $GostLog) {
         $tail = Read-LogTail $GostLog 3
@@ -567,25 +584,27 @@ function Start-Gost {
 }
 
 function Stop-Gost {
-    $listenPid = Get-ListenerProcessId $BridgePort
-    if ($listenPid) {
-        $owner = Get-Process -Id $listenPid -ErrorAction SilentlyContinue
-        if ($owner -and $owner.ProcessName -eq "gost") {
-            Stop-Process -Id $listenPid -Force -ErrorAction SilentlyContinue
-        }
+    $process = Get-OwnedProcess $GostProcess
+    if ($process) {
+        Stop-Process -InputObject $process -Force -ErrorAction Stop
+        if (-not $process.WaitForExit(2000)) { throw "Мост gost ещё работает." }
     }
-    Start-Sleep -Milliseconds 400
-    if (Gost-Up) { "Мост gost ещё работает." } else { "Мост gost остановлен." }
+    Remove-Item -LiteralPath $GostProcess -Force -ErrorAction SilentlyContinue
+    "Мост gost остановлен."
 }
 
 function Start-ProxyPair {
     param([bool]$Routing = $true)
     if (-not (Tunnel-Up)) { return "Сначала запустите туннель — без него прокси некуда вести." }
     $msgs = New-Object System.Collections.Generic.List[string]
+    $hadBridge = Gost-Up
     $bridge = Start-Gost
     if ($bridge -ne "Мост gost уже запущен.") { $msgs.Add($bridge) }
     if (-not (Gost-Up)) { return ($msgs -join " ") }
-    Set-SystemProxy $true $Routing
+    try { Set-SystemProxy $true $Routing } catch {
+        if (-not $hadBridge) { Stop-Gost | Out-Null }
+        throw
+    }
     $mode = if ($Routing) { "исключения из списка включены" } else { "весь внешний трафик через прокси" }
     $msgs.Add("Прокси включён -> 127.0.0.1:${BridgePort} ($mode).")
     $msgs -join " "

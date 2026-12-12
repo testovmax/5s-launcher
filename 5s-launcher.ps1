@@ -510,8 +510,24 @@ function Refresh-Status {
     $who = if ($conn) { $conn.name } else { "сервер не выбран" }
     $kind = if ($conn -and $conn.protocol -eq "vless") { "VLESS" } else { "SSH" }
     $ping = if ($global:FiveSPingText) { " · $($global:FiveSPingText)" } else { "" }
-    if (Tunnel-Up) { $StTunnel.Text = "${kind}: работает · $who$ping"; $DotTunnel.Foreground = "#2D7FE0"; $BtnTunnel.Content = "Остановить" }
-    else           { $StTunnel.Text = "${kind}: остановлен · $who$ping"; $DotTunnel.Foreground = "#D97757"; $BtnTunnel.Content = "Запустить" }
+    $tunnelUp = Tunnel-Up
+    $requested = Tunnel-Requested
+    if ($tunnelUp) {
+        $StTunnel.Text = "${kind}: работает · $who$ping"
+        $DotTunnel.Foreground = "#2D7FE0"
+        $script:LastTunnelError = ''
+    } else {
+        $state = if ($requested) { 'подключается' } else { 'остановлен' }
+        $StTunnel.Text = "${kind}: $state · $who$ping"
+        $DotTunnel.Foreground = "#D97757"
+        $detail = Read-LogTail $TunnelLog 1
+        if (-not $detail -and -not $requested) { $detail = Read-LogTail $TunnelWorkerLog 2 }
+        if ($detail -and $detail -ne $script:LastTunnelError) {
+            $script:LastTunnelError = $detail
+            Log "$detail $(Read-LogTail $TunnelClientLog 1)"
+        }
+    }
+    $BtnTunnel.Content = if ($requested) { 'Остановить' } else { 'Запустить' }
     if (ProxyPair-On) {
         $StProxy.Text = "Прокси: включён (127.0.0.1:$BridgePort)"
         $DotProxy.Foreground = "#2D7FE0"
@@ -554,15 +570,18 @@ function Invoke-LauncherAction([string]$Name) {
     $script:ActionBusy = $true
     $window.Cursor = [System.Windows.Input.Cursors]::Wait
     try {
-        $result = switch ($Name) {
-            "start-tunnel"  { Start-Tunnel }
-            "stop-tunnel"   { Stop-Tunnel }
-            "start-proxy"   { $cfg = Get-LauncherConfig; Start-ProxyPair -Routing ([bool]$cfg.routing) }
-            "stop-proxy"    { Stop-ProxyPair }
-            "switch-tunnel" { Switch-Tunnel }
-            "apply-routing" { Apply-Routing }
-            default         { "Неизвестное действие: $name" }
-        }
+        $result = Invoke-NetworkChange {
+            param([string]$commandName)
+            switch ($commandName) {
+                "start-tunnel"  { Start-Tunnel }
+                "stop-tunnel"   { Stop-Tunnel }
+                "start-proxy"   { $cfg = Get-LauncherConfig; Start-ProxyPair -Routing ([bool]$cfg.routing) }
+                "stop-proxy"    { Stop-ProxyPair }
+                "switch-tunnel" { Switch-Tunnel }
+                "apply-routing" { Apply-Routing }
+                default         { "Неизвестное действие: $commandName" }
+            }
+        } -ArgumentList $Name
         if ($result) { Log ($result -join " ") }
     } catch {
         Log ("Ошибка: " + $_.Exception.Message)
@@ -695,7 +714,7 @@ function Get-SelectedConnection {
 
 # ---- actions ----
 $BtnTunnel.Add_Click({
-    if (Tunnel-Up) { Log "Останавливаю туннель..."; Invoke-LauncherAction "stop-tunnel" }
+    if (Tunnel-Requested) { Log "Останавливаю туннель..."; Invoke-LauncherAction "stop-tunnel" }
     else { Log "Запускаю туннель..."; Invoke-LauncherAction "start-tunnel" }
 })
 
@@ -728,7 +747,7 @@ $SrvCombo.Add_SelectionChanged({
     if (-not $newId) { return }
     $cfg = Get-LauncherConfig
     if ($newId -eq [string]$cfg.activeId) { return }
-    if (Tunnel-Up) {
+    if (Tunnel-Requested) {
         $answer = [System.Windows.MessageBox]::Show(
             $window,
             "Переключить туннель на выбранный сервер?",
@@ -778,7 +797,7 @@ $MiEdit.Add_Click({
     if ($msg -ne "Подключение сохранено.") { Log $msg; return }
     Update-ConnectionList
     Log $msg
-    if (Tunnel-Up -and $cur.id -eq [string](Get-LauncherConfig).activeId) {
+    if ((Tunnel-Requested) -and $cur.id -eq [string](Get-LauncherConfig).activeId) {
         $answer = [System.Windows.MessageBox]::Show(
             $window,
             "Перезапустить туннель с новыми данными?",
@@ -796,7 +815,7 @@ $MiEdit.Add_Click({
 $MiDel.Add_Click({
     $cur = Get-SelectedConnection
     if (-not $cur) { return }
-    if ((Tunnel-Up) -and $cur.id -eq [string](Get-LauncherConfig).activeId) {
+    if ((Tunnel-Requested) -and $cur.id -eq [string](Get-LauncherConfig).activeId) {
         [System.Windows.MessageBox]::Show($window, "Сначала остановите туннель — это активный сервер.", "5S Launcher", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
         return
     }
@@ -818,28 +837,6 @@ $pingTimer.Interval = [TimeSpan]::FromSeconds(5)
 $pingTimer.Add_Tick({ try { Start-ServerPing } catch { $global:FiveSPingBusy = $false } })
 $pingTimer.Start()
 Start-ServerPing
-
-# Tunnel drop: close the Claude desktop app. A manual Stop sets the flag first.
-$script:TunnelWasUp = [bool](Tunnel-Up)
-$tunnelWatch = New-Object System.Windows.Threading.DispatcherTimer
-$tunnelWatch.Interval = [TimeSpan]::FromMilliseconds(250)
-$tunnelWatch.Add_Tick({
-    try {
-        $up = [bool](Tunnel-Up)
-        if ($up) {
-            $global:FiveSUserStoppedTunnel = $false
-        } elseif ($script:TunnelWasUp) {
-            if ($global:FiveSUserStoppedTunnel) {
-                $global:FiveSUserStoppedTunnel = $false
-            } else {
-                $msg = Stop-ClaudeApp
-                if ($msg) { Log $msg } else { Log "Туннель упал." }
-            }
-        }
-        $script:TunnelWasUp = $up
-    } catch {}
-})
-$tunnelWatch.Start()
 
 Update-ConnectionList
 Log "Пульт запущен."
